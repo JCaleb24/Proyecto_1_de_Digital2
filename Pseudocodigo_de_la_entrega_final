@@ -1,0 +1,314 @@
+## 1. DECLARACIONES
+
+```
+// Pines que uso en el ESP32
+LM35 = 34            // tiene que ser ADC1 porque el ADC2 se muere con el WiFi
+BOTON = 13           // va a GND y usa el pull-up interno
+LED_R = 25, LED_G = 26, LED_B = 27
+SERVO = 33
+SEGMENTOS = 2, 5, 21, 18, 17, 4, 22    // a, b, c, d, e, f, g
+PUNTO = 19
+DIGITOS = 15, 16, 14, 23               // el 12 no se puede usar, no deja arrancar la placa
+
+// Umbrales de la Tabla 1 de la guia
+T_FRIO = 23, T_SEGURO = 25, T_LIMITE = 27
+
+// Del sensor
+MV_POR_GRADO = 10    // el LM35 da 10 mV por cada grado
+MUESTRAS = 50
+PERIODO_MEDICION = 100 ms
+
+// Del PWM
+CANAL_R = 0, CANAL_G = 1, CANAL_B = 2, CANAL_SERVO = 4
+// el servo va en el canal 4 y no en el 3 porque el 3 comparte timer con el 2
+// y le cambiaria la frecuencia al azul
+FREQ_LED = 5 kHz con 8 bits
+FREQ_SERVO = 50 Hz con 16 bits
+
+// Del display
+MS_POR_DIGITO = 2    // 2 ms x 4 digitos = 125 Hz, el ojo no lo ve parpadear
+
+REBOTE = 250 ms
+```
+
+```
+// ARRAY con los patrones de cada simbolo en hexadecimal.
+// Cada bit es un segmento: bit0=a, bit1=b, ... bit6=g
+// La casilla del array es el numero que dibuja
+PATRONES = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F,
+            0x00 (apagado), 0x40 (guion), 0x39 (letra C)}
+```
+
+```
+// STRUCT para que la Tabla 1 quede como datos y no como un monton de if
+ESTRUCTURA EstadoTermico:
+    nombre, r, g, b, angulo
+
+ESTADOS = {
+    {"RIESGO POR FRIO",    azul,      compuerta cerrada 0 grados}
+    {"RANGO SEGURO",       verde,     compuerta media 45 grados}
+    {"CERCA DEL LIMITE",   amarillo,  compuerta media 45 grados}
+    {"RIESGO POR CALOR",   rojo,      compuerta abierta 90 grados}
+}
+```
+
+```
+// VARIABLES GLOBALES
+// las volatile son las que comparten el loop y las interrupciones
+volatile banderaBoton = falso
+volatile ultimoPulso = 0
+volatile bufferDisplay = {guion, guion, guion, letra C}
+volatile digitoActual = 0
+volatile mostrarPunto = falso
+
+timerDisplay = nulo
+muxDisplay, muxBoton = candados abiertos
+
+temperaturaActual = 0     // la ultima lectura
+temperaturaLatch = 0      // la que se congela cuando presiono el boton
+ultimaMedicion = 0
+```
+
+---
+
+## 2. INTERRUPCION DEL BOTON
+
+```
+ISR isrBoton():
+    ahora = millis()
+
+    // antirebote: si el flanco llego muy pegado al anterior es rebote y lo ignoro
+    SI (ahora - ultimoPulso) > REBOTE ENTONCES
+        ultimoPulso = ahora
+        banderaBoton = verdadero
+    FIN SI
+    // aqui no hago nada mas porque la ISR tiene que ser corta,
+    // el trabajo pesado lo hace el loop
+FIN ISR
+```
+
+---
+
+## 3. INTERRUPCION DEL TIMER (multiplexeo del display)
+
+```
+ISR isrDisplay():          // se ejecuta cada 2 ms
+    CERRAR candado muxDisplay
+
+    // 1. apago todos los digitos antes de cambiar los segmentos
+    //    si no lo hago se ve el ghosting
+    PARA i DESDE 0 HASTA 3:
+        apagar DIGITOS[i]
+    FIN PARA
+
+    // 2. agarro el patron del simbolo que toca
+    patron = PATRONES[bufferDisplay[digitoActual]]
+
+    // recorro el patron bit a bit, si el bit es 1 enciendo el segmento
+    PARA i DESDE 0 HASTA 6:
+        SI el bit i del patron es 1 ENTONCES
+            encender SEGMENTOS[i]
+        SINO
+            apagar SEGMENTOS[i]
+        FIN SI
+    FIN PARA
+
+    // 3. el punto solo va en el segundo digito y solo si ya hubo una medicion
+    SI digitoActual == 1 Y mostrarPunto ENTONCES
+        encender PUNTO
+    SINO
+        apagar PUNTO
+    FIN SI
+
+    // 4. ahora si enciendo el digito
+    encender DIGITOS[digitoActual]
+
+    // 5. paso al siguiente para la proxima vez
+    digitoActual = digitoActual + 1
+    SI digitoActual >= 4 ENTONCES
+        digitoActual = 0
+    FIN SI
+
+    ABRIR candado muxDisplay
+FIN ISR
+```
+
+---
+
+## 4. FUNCIONES
+
+```
+FUNCION leerTemperatura() devuelve grados:
+    suma = 0
+    PARA i DESDE 0 HASTA MUESTRAS-1:
+        suma = suma + analogReadMilliVolts(LM35)
+    FIN PARA
+
+    // promedio para que no salte tanto
+    milivoltios = suma / MUESTRAS
+
+    // filtro pasa bajos para suavizar todavia mas
+    adcMv = alpha * milivoltios + (1 - alpha) * adcMv
+
+    devolver adcMv / MV_POR_GRADO
+FIN FUNCION
+```
+
+```
+FUNCION determinarEstado(t) devuelve indice:
+    SI t < 23 ENTONCES devolver 0        // riesgo por frio
+    SINO SI t < 25 ENTONCES devolver 1   // rango seguro
+    SINO SI t < 27 ENTONCES devolver 2   // cerca del limite
+    SINO devolver 3                      // riesgo por calor
+FIN FUNCION
+```
+
+```
+FUNCION aplicarColor(r, g, b):
+    // el duty cycle de cada canal es la intensidad de cada color,
+    // mezclando los 3 sale el color final
+    escribir PWM canal R con r
+    escribir PWM canal G con g
+    escribir PWM canal B con b
+FIN FUNCION
+```
+
+```
+FUNCION moverServo(grados):
+    // el servo no lee intensidad, lee el ancho del pulso
+    // entre 500 y 2500 us dentro de un periodo de 20 ms
+    anchoUs = 500 + (grados * 2000) / 180
+    duty = (anchoUs * 65536) / 20000
+    escribir PWM canal SERVO con duty
+FIN FUNCION
+```
+
+```
+FUNCION actualizarDisplay(t):
+    SI t < 0 ENTONCES t = 0
+    SI t > 99.9 ENTONCES t = 99.9
+
+    valor = entero(t * 10 + 0.5)      // 25.34 se vuelve 253
+
+    decenas = valor / 100
+    unidades = (valor / 10) modulo 10
+    decimas = valor modulo 10
+
+    // seccion critica porque este buffer tambien lo lee la ISR del timer
+    CERRAR candado muxDisplay
+        bufferDisplay[0] = decenas
+        bufferDisplay[1] = unidades
+        bufferDisplay[2] = decimas
+        bufferDisplay[3] = letra C
+        mostrarPunto = verdadero
+    ABRIR candado muxDisplay
+FIN FUNCION
+```
+
+---
+
+## 5. SETUP
+
+```
+INICIO setup:
+    iniciar Serial a 115200
+
+    // configuro los pines con un for recorriendo los arrays
+    PARA cada pin de SEGMENTOS: ponerlo como salida y apagarlo
+    poner PUNTO como salida y apagarlo
+    PARA cada pin de DIGITOS: ponerlo como salida y apagarlo
+    poner BOTON como entrada con pull-up interno
+
+    // configuro las 4 senales PWM: canal, frecuencia, resolucion y lo amarro al pin
+    configurar canal R, G y B a 5 kHz con 8 bits
+    configurar canal SERVO a 50 Hz con 16 bits
+
+    // estado inicial, todo apagado y la compuerta cerrada
+    aplicarColor(0, 0, 0)
+    moverServo(0)
+
+    // conecto la interrupcion del boton por flanco de bajada
+    attachInterrupt(BOTON, isrBoton, FALLING)
+
+    // el timer va de ultimo porque los pines ya tienen que estar listos
+    // prescaler 80: 80 MHz / 80 = 1 MHz, o sea 1 tick = 1 microsegundo
+    timerDisplay = timerBegin(timer 0, prescaler 80, cuenta hacia arriba)
+    attachInterrupt del timer a isrDisplay
+    alarma cada 2000 ticks (2 ms) con recarga automatica
+    habilitar la alarma
+
+    // conexion a Adafruit IO
+    conectar a Adafruit IO
+    MIENTRAS no este conectado:
+        esperar e imprimir un punto
+    FIN MIENTRAS
+    imprimir el estado de la conexion
+FIN setup
+```
+
+---
+
+## 6. LOOP
+
+```
+INICIO loop:
+
+    io.run()      // esto mantiene viva la conexion con Adafruit IO
+
+    // ---- publicar a Adafruit IO cada cierto tiempo ----
+    SI (millis() > ultimoEnvio + 5000) ENTONCES
+        mandar temperaturaLatch al feed de temperatura
+        mandar el estado de la compuerta al feed de la rejilla
+        ultimoEnvio = millis()
+    FIN SI
+
+    // ---- medicion en segundo plano ----
+    // se mide siempre pero no se muestra hasta que presione el boton
+    SI (millis() - ultimaMedicion) >= PERIODO_MEDICION ENTONCES
+        ultimaMedicion = millis()
+        temperaturaActual = leerTemperatura()
+    FIN SI
+
+    // ---- inspeccion en el checkpoint ----
+    huboInspeccion = falso
+
+    // leo y limpio la bandera dentro de una seccion critica
+    // para no perder un pulso que llegue justo en ese momento
+    CERRAR candado muxBoton
+        SI banderaBoton ENTONCES
+            banderaBoton = falso
+            huboInspeccion = verdadero
+        FIN SI
+    ABRIR candado muxBoton
+
+    SI huboInspeccion ENTONCES
+
+        // congelo el valor, esta es la lectura oficial de la parada
+        temperaturaLatch = temperaturaActual
+
+        // clasifico segun la Tabla 1
+        idx = determinarEstado(temperaturaLatch)
+
+        // muevo los actuadores
+        aplicarColor(ESTADOS[idx].r, ESTADOS[idx].g, ESTADOS[idx].b)
+        moverServo(ESTADOS[idx].angulo)
+
+        // actualizo el display
+        actualizarDisplay(temperaturaLatch)
+
+        // reporte por serial
+        imprimir "Inspeccion -> T = ", temperaturaLatch, " C | Estado: ",
+                 ESTADOS[idx].nombre, " | Compuerta: ", ESTADOS[idx].angulo
+
+    FIN SI
+
+FIN loop
+```
+
+---
+
+## Nota sobre el diseno
+
+En todo el programa no hay ni un `delay()`. El display corre por el timer de
+hardware y el boton por interrupcion externa, asi que las tres partes funcionan
+al mismo tiempo aunque el loop se quede ocupado publicando a Adafruit IO.
