@@ -1,0 +1,168 @@
+#include <Arduino.h>
+
+#define PIN_LM35            34
+#define PIN_BOTON           13
+
+#define PIN_LED_R           25
+#define PIN_LED_G           26
+#define PIN_LED_B           27
+
+#define PIN_SERVO           33
+
+#define T_FRIO              23.0
+#define T_SEGURO            25.0
+#define T_LIMITE            27.0
+
+#define MV_POR_GRADO        10.0
+#define OFFSET_MV            0.0
+#define MUESTRAS              50
+#define PERIODO_MEDICION_MS  100
+
+#define CANAL_R              0
+#define CANAL_G              1
+#define CANAL_B              2
+#define CANAL_SERVO          4
+
+#define FREQ_LED          5000
+#define RES_LED              8
+#define FREQ_SERVO          50
+#define RES_SERVO           16
+#define PULSO_MIN_US       500
+#define PULSO_MAX_US      2500
+
+#define REBOTE_MS          250
+
+typedef struct {
+  const char *nombre;
+  uint8_t r;
+  uint8_t g;
+  uint8_t b;
+  uint8_t angulo;
+} EstadoTermico;
+
+const EstadoTermico ESTADOS[4] = {
+  { "RIESGO POR FRIO",    0, 0,   255,  0 },
+  { "RANGO SEGURO",       0, 255, 0,   45 },
+  { "CERCA DEL LIMITE", 255, 120, 0,   45 },
+  { "RIESGO POR CALOR", 255, 0,   0,   90 }
+};
+
+volatile bool banderaBoton = false;
+volatile unsigned long ultimoPulso = 0;
+
+portMUX_TYPE muxBoton = portMUX_INITIALIZER_UNLOCKED;
+
+float temperaturaActual = 0.0;
+float temperaturaLatch  = 0.0;
+unsigned long ultimaMedicion = 0;
+
+void IRAM_ATTR isrBoton() {
+  unsigned long ahora = millis();
+
+  if (ahora - ultimoPulso > REBOTE_MS) {
+    ultimoPulso = ahora;
+    banderaBoton = true;
+  }
+}
+
+float leerTemperatura() {
+  uint32_t suma = 0;
+
+  for (int i = 0; i < MUESTRAS; i++) {
+    suma += analogReadMilliVolts(PIN_LM35);
+  }
+
+  float milivoltios = (float)suma / (float)MUESTRAS - OFFSET_MV;
+
+  return milivoltios / MV_POR_GRADO;
+}
+
+uint8_t determinarEstado(float t) {
+  if (t < T_FRIO) {
+    return 0;
+  } else if (t < T_SEGURO) {
+    return 1;
+  } else if (t < T_LIMITE) {
+    return 2;
+  } else {
+    return 3;
+  }
+}
+
+void aplicarColor(uint8_t r, uint8_t g, uint8_t b) {
+  ledcWrite(CANAL_R, r);
+  ledcWrite(CANAL_G, g);
+  ledcWrite(CANAL_B, b);
+}
+
+void moverServo(uint8_t grados) {
+  uint32_t anchoUs = PULSO_MIN_US +
+                     ((uint32_t)grados * (PULSO_MAX_US - PULSO_MIN_US)) / 180;
+
+  uint32_t duty = (anchoUs * 65536UL) / 20000UL;
+
+  ledcWrite(CANAL_SERVO, duty);
+}
+
+void configurarPWM() {
+  ledcSetup(CANAL_R, FREQ_LED, RES_LED);
+  ledcAttachPin(PIN_LED_R, CANAL_R);
+
+  ledcSetup(CANAL_G, FREQ_LED, RES_LED);
+  ledcAttachPin(PIN_LED_G, CANAL_G);
+
+  ledcSetup(CANAL_B, FREQ_LED, RES_LED);
+  ledcAttachPin(PIN_LED_B, CANAL_B);
+
+  ledcSetup(CANAL_SERVO, FREQ_SERVO, RES_SERVO);
+  ledcAttachPin(PIN_SERVO, CANAL_SERVO);
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(PIN_BOTON, INPUT_PULLUP);
+
+  configurarPWM();
+
+  aplicarColor(0, 0, 0);
+  moverServo(0);
+
+  attachInterrupt(digitalPinToInterrupt(PIN_BOTON), isrBoton, FALLING);
+
+  Serial.println("Version 1 lista. Presione el boton para inspeccionar.");
+}
+
+void loop() {
+
+  if (millis() - ultimaMedicion >= PERIODO_MEDICION_MS) {
+    ultimaMedicion = millis();
+    temperaturaActual = leerTemperatura();
+  }
+
+  bool huboInspeccion = false;
+
+  portENTER_CRITICAL(&muxBoton);
+  if (banderaBoton) {
+    banderaBoton = false;
+    huboInspeccion = true;
+  }
+  portEXIT_CRITICAL(&muxBoton);
+
+  if (huboInspeccion) {
+    temperaturaLatch = temperaturaActual;
+
+    uint8_t idx = determinarEstado(temperaturaLatch);
+
+    aplicarColor(ESTADOS[idx].r, ESTADOS[idx].g, ESTADOS[idx].b);
+    moverServo(ESTADOS[idx].angulo);
+
+    Serial.print("Inspeccion -> T = ");
+    Serial.print(temperaturaLatch, 1);
+    Serial.print(" C | Estado: ");
+    Serial.print(ESTADOS[idx].nombre);
+    Serial.print(" | Compuerta: ");
+    Serial.print(ESTADOS[idx].angulo);
+    Serial.println(" grados");
+  }
+}
