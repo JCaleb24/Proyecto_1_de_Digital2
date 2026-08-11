@@ -1,0 +1,455 @@
+#include <Arduino.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <driver/ledc.h>
+#include <driver/gpio.h>
+#include "config.h"
+
+#define IO_LOOP_DELAY 5000
+unsigned long lastUpdate = 0;
+// LM35
+#define PIN_LM35            34
+
+//Pushbutton Va del pin a GND; se usa el pull-up interno.
+#define PIN_BOTON           35
+
+// LED RGB - 3 señales PWM
+#define PIN_LED_R           25
+#define PIN_LED_G           26
+#define PIN_LED_B           27
+
+// Servomotor de la compuerta - 4ta señal PWM
+#define PIN_SERVO           33
+
+//Segmentos del display
+#define PIN_SEG_A           2
+#define PIN_SEG_B           5
+#define PIN_SEG_C           21
+#define PIN_SEG_D           18
+#define PIN_SEG_E           17
+#define PIN_SEG_F            4
+#define PIN_SEG_G           22
+#define PIN_SEG_DP          19
+
+//   Comunes (catodos) de cada digito
+#define PIN_DIG_1           15
+#define PIN_DIG_2            16
+#define PIN_DIG_3            12
+#define PIN_DIG_4           23
+
+
+#define SEG_ON              HIGH
+#define SEG_OFF             LOW
+#define DIG_ON              HIGH
+#define DIG_OFF             LOW
+
+
+//Umbrales de la temperatura
+#define T_FRIO              23.0    
+#define T_SEGURO            25.0    
+#define T_LIMITE            27.0    
+
+// --- Conversion del LM35 ---
+#define MV_POR_GRADO        10.0   //sensibili7dad del LM35
+#define OFFSET_MV           0.0    
+
+#define MUESTRAS            1   // Cuantas lecturas se suman y se dividen antes de usar el dato
+
+#define PERIODO_MEDICION_MS 100     //cada cuanto se mide el sensor
+
+// --- PWM ---
+// PWM (frecuencia, duty cycle y resolucion)
+
+#define CANAL_R             0
+#define CANAL_G             1
+#define CANAL_B             2
+#define CANAL_SERVO         4
+
+// RGB
+#define FREQ_LED            5000    // 5 kHz
+#define RES_LED             8       // 8 bits - duty de 0 a 255
+#define FREQ_SERVO          50      // 50 Hz - periodo de 20 ms
+
+// SERVO
+#define RES_SERVO           16      // 16 bits - duty de 0 a 65535
+#define PULSO_MIN_US        500     // ancho de pulso - 0 grados
+#define PULSO_MAX_US        2500    // ancho de pulso - 180 grados
+
+// --- Display --- 
+#define NUM_DIGITOS         4
+#define MS_POR_DIGITO       2       // 2 ms x 4 digitos - 125 Hz de refresco
+#define IDX_BLANCO          10      // Patron apagado 
+#define IDX_GUION           11      // Patron -
+#define IDX_LETRA_C         12      // Patron C
+
+
+#define REBOTE_MS           250    
+
+
+ 
+
+//  arrays
+const uint8_t pinesSegmentos[7] = {
+  PIN_SEG_A, PIN_SEG_B, PIN_SEG_C, PIN_SEG_D, PIN_SEG_E, PIN_SEG_F, PIN_SEG_G
+};
+
+const uint8_t pinesDigitos[NUM_DIGITOS] = {
+  PIN_DIG_1, PIN_DIG_2, PIN_DIG_3, PIN_DIG_4
+};
+
+/* Patrones de cada numero, cada bit representa un segmento:
+  bit0=a, bit1=b, bit2=c, bit3=d, bit4=e, bit5=f, bit6=g
+  y 0x-- es el numero en hexadecimal y cada casilla del ARRAY es su numero.
+  mas adelante cada bit del numero hexadecimal se convierte en un segmento 
+  donde segmento a = bit0, b = bit1, etc. */
+const uint8_t PATRONES[13] = {
+  0x3F,  //  0 
+  0x06,  //  1 
+  0x5B,  //  2 
+  0x4F,  //  3 
+  0x66,  //  4 
+  0x6D,  //  5 
+  0x7D,  //  6 
+  0x07,  //  7 
+  0x7F,  //  8 
+  0x6F,  //  9 
+  0x00,  // 10 = apagado          */
+  0x40,  // 11 = guion (solo g)   */
+  0x39   // 12 = letra C
+};
+
+// struct para que la tabla de umbrales de temperatura quede como datos y no como un monton de if
+typedef struct {
+  const char *nombre;
+  uint8_t r;
+  uint8_t g;
+  uint8_t b;
+  uint8_t angulo;
+} EstadoTermico;
+
+const EstadoTermico ESTADOS[4] = {
+  { "RIESGO POR FRIO",    0, 0,   255,  0 },  // azul     - cerrado 
+  { "RANGO SEGURO",       0, 255, 0,   45 },  // verde    - medio   
+  { "CERCA DEL LIMITE", 255, 120, 0,   45 },  // amarillo - medio   
+  { "RIESGO POR CALOR", 255, 0,   0,   90 }   // rojo     - abierto
+};
+
+
+
+// volatile para todo lo que comparten el loop y una ISR
+volatile bool banderaBoton = false;          // la ISR avisa que hubo pulso
+volatile unsigned long ultimoPulso = 0;      // para el antirrebote
+
+volatile uint8_t bufferDisplay[NUM_DIGITOS] = {
+  IDX_GUION, IDX_GUION, IDX_GUION, IDX_LETRA_C
+};
+volatile uint8_t digitoActual = 0;           // cual digito toca encender   
+volatile bool mostrarPunto = false;          // hay una medicion valida? 
+
+hw_timer_t *timerDisplay = NULL;             // timer HW
+
+// Proteccion de variables compartidas con la ISR.
+portMUX_TYPE muxDisplay = portMUX_INITIALIZER_UNLOCKED; //CANDADOS ABIERTOS
+portMUX_TYPE muxBoton   = portMUX_INITIALIZER_UNLOCKED;
+
+float temperaturaActual = 0.0;   // ultima lectura del sensor             
+float temperaturaLatch  = 0.0;   // valor congelado en la ultima inspeccion
+unsigned long ultimaMedicion = 0;
+AdafruitIO_Feed *canalTemperatura = io.feed("temperatura");
+
+
+
+void handleMessage(AdafruitIO_Data *data);
+
+// ------ ISR del pushbutton --------
+
+void IRAM_ATTR isrBoton() {
+  unsigned long ahora = millis();
+
+  // Antirebote
+  if (ahora - ultimoPulso > REBOTE_MS) {
+    ultimoPulso = ahora;
+    banderaBoton = true;
+  }
+}
+
+// --- ISR del timer en el display ----
+void IRAM_ATTR isrDisplay() {
+  portENTER_CRITICAL_ISR(&muxDisplay);
+
+  uint8_t i;
+
+  // 1) Apagar TODOS los digitos antes de cambiar los segmentos.
+  for (i = 0; i < NUM_DIGITOS; i++) {
+    digitalWrite(pinesDigitos[i], DIG_OFF);   // //** Leccion 2
+  }
+
+  // 2) Cargar el patron del digito que toca
+  uint8_t indice = bufferDisplay[digitoActual];
+  uint8_t patron = PATRONES[indice];
+
+  for (i = 0; i < 7; i++) {                   /* //** Leccion 2: for */
+    if ((patron >> i) & 0x01) {               // lo que hace es que agarra el patron de hexadecimal en binario y lo recorre bit a bit, si el bit es 1 enciende el segmento correspondiente, si es 0 lo apaga
+      digitalWrite(pinesSegmentos[i], SEG_ON);
+    } else {
+      digitalWrite(pinesSegmentos[i], SEG_OFF);
+    }
+  }
+
+  // 3) El punto decimal solo se enciende en el digito de las unidades
+ 
+  if (digitoActual == 1 && mostrarPunto) {
+    digitalWrite(PIN_SEG_DP, SEG_ON);
+  } else {
+    digitalWrite(PIN_SEG_DP, SEG_OFF);
+  }
+
+  // 4) encender el digito */
+  digitalWrite(pinesDigitos[digitoActual], DIG_ON);
+
+  /* 5) Avanzar al siguiente digito para la proxima interrupcion */
+  digitoActual++;
+  if (digitoActual >= NUM_DIGITOS) { // si ya se mostraron los 4 digitos, volver al primero
+    digitoActual = 0;
+  }
+
+  portEXIT_CRITICAL_ISR(&muxDisplay);
+}
+
+
+
+void configurarPines() {
+  uint8_t i;
+
+  /* Basicamente configurar pines mediante un for que hace un pinMode y un pinWrite 
+  en cada pin que esta en los ARRAYS*/
+  for (i = 0; i < 7; i++) {
+    pinMode(pinesSegmentos[i], OUTPUT);
+    digitalWrite(pinesSegmentos[i], SEG_OFF);
+  }
+
+  pinMode(PIN_SEG_DP, OUTPUT);
+  digitalWrite(PIN_SEG_DP, SEG_OFF);
+
+  for (i = 0; i < NUM_DIGITOS; i++) {
+    pinMode(pinesDigitos[i], OUTPUT);
+    digitalWrite(pinesDigitos[i], DIG_OFF);
+  }
+
+  //pull-up interno
+  pinMode(PIN_BOTON, INPUT_PULLUP);
+}
+
+void configurarPWM() {
+  /* PWM. Se define canal, frecuencia y resolucion, y luego
+   * se la asigna el canal a un pin fisico. */
+  ledcSetup(CANAL_R, FREQ_LED, RES_LED);
+  ledcAttachPin(PIN_LED_R, CANAL_R);
+
+  ledcSetup(CANAL_G, FREQ_LED, RES_LED);
+  ledcAttachPin(PIN_LED_G, CANAL_G);
+
+  ledcSetup(CANAL_B, FREQ_LED, RES_LED);
+  ledcAttachPin(PIN_LED_B, CANAL_B);
+
+  ledcSetup(CANAL_SERVO, FREQ_SERVO, RES_SERVO);
+  ledcAttachPin(PIN_SERVO, CANAL_SERVO);
+}
+
+void configurarTimer() {
+  timerDisplay = timerBegin(0, 80, true);   
+  timerAttachInterrupt(timerDisplay, &isrDisplay, true);
+
+  /* Alarma cada MS_POR_DIGITO milisegundos, con recarga automatica */
+  timerAlarmWrite(timerDisplay, MS_POR_DIGITO * 1000, true);
+  timerAlarmEnable(timerDisplay);
+}
+
+double adcRaw = 0;
+double adcMv = 0;
+double alpha =0.05;
+
+//Lector de temperatura 
+float leerTemperatura() {
+  uint32_t suma = 0;
+  for (int i = 0; i < MUESTRAS; i++) {
+    suma += analogReadMilliVolts(PIN_LM35);
+  }
+  float milivoltios = (float)suma / (float)MUESTRAS - OFFSET_MV;
+
+  adcMv = alpha * milivoltios + (1 - alpha) * adcMv;  //filtro pasa bajos para suavizar la lectura del sensor
+  return adcMv / MV_POR_GRADO;
+  //return milivoltios / MV_POR_GRADO;
+}
+
+// Devuelve el indice del arreglo ESTADOS[]
+
+uint8_t determinarEstado(float t) {
+  if (t < T_FRIO) {
+    return 0;                 /* riesgo por frio    */
+  } else if (t < T_SEGURO) {
+    return 1;                 /* rango seguro       */
+  } else if (t < T_LIMITE) {
+    return 2;                 /* cerca del limite   */
+  } else {
+    return 3;                 /* riesgo por calor   */
+  }
+}
+
+// color del LED RGB
+
+void aplicarColor(uint8_t r, uint8_t g, uint8_t b) {
+  uint8_t dutyR = r;
+  uint8_t dutyG = g;
+  uint8_t dutyB = b;
+
+
+  ledcWrite(CANAL_R, dutyR);
+  ledcWrite(CANAL_G, dutyG);
+  ledcWrite(CANAL_B, dutyB);
+}
+
+// Traduce un angulo (0 a 180) al duty cycle que necesita el servo.
+
+void moverServo(uint8_t grados) {
+  uint32_t anchoUs = PULSO_MIN_US +
+                     ((uint32_t)grados * (PULSO_MAX_US - PULSO_MIN_US)) / 180;
+
+  /* 20000 us es el periodo de una senal de 50 Hz y 65536 = 2^16 */
+  uint32_t duty = (anchoUs * 65536UL) / 20000UL;
+
+  ledcWrite(CANAL_SERVO, duty);
+}
+
+// cargar el numero en el buffer del display
+
+void actualizarDisplay(float t) {
+  if (t < 0.0)  { t = 0.0;  }
+  if (t > 99.9) { t = 99.9; }
+
+
+  int valor = (int)(t * 10.0);
+
+  uint8_t decenas  = valor / 100;
+  uint8_t unidades = (valor / 10) % 10;
+  uint8_t decimas  = valor % 10;
+
+// seccion critica para escribir la variable compartida
+  portENTER_CRITICAL(&muxDisplay);
+  bufferDisplay[0] = decenas;
+  bufferDisplay[1] = unidades;
+  bufferDisplay[2] = decimas;
+  bufferDisplay[3] = IDX_LETRA_C;
+  mostrarPunto = true;
+  portEXIT_CRITICAL(&muxDisplay);
+}
+
+// SETUP ==========================================================================
+void setup() {
+  Serial.begin(115200);
+
+  configurarPines();
+  configurarPWM();
+
+  // Estado inicial: LED apagado y compuerta cerrada
+  aplicarColor(0, 0, 0);
+  moverServo(0);
+
+  attachInterrupt(digitalPinToInterrupt(PIN_BOTON), isrBoton, FALLING);
+
+  configurarTimer();
+
+   while (!Serial)
+    ;
+
+  Serial.print("Connecting to Adafruit IO");
+  io.connect();
+
+  // set up a message handler for the count feed.
+  // the handleMessage function (defined below)
+  // will be called whenever a message is
+  // received from adafruit io.
+  canalTemperatura->onMessage(handleMessage);
+  while (io.status() < AIO_CONNECTED) {
+    Serial.print(".");
+    delay(500);
+  }
+
+  Serial.println();
+  Serial.println(io.statusText());
+  canalTemperatura->get();
+}
+
+
+void loop() {
+
+  io.run();
+
+  if (millis() > (lastUpdate + IO_LOOP_DELAY)) {
+    // save count to the 'counter' feed on Adafruit IO
+    Serial.print("sending -> ");
+    Serial.println(leerTemperatura(), 1 );
+    canalTemperatura->save(leerTemperatura(), 1 );
+
+    // increment the count by 1
+    adcMv++;
+
+    // after publishing, store the current time
+    lastUpdate = millis();
+  }
+
+
+
+  
+
+  // Medicion de temperatura en segundo plano
+  if (millis() - ultimaMedicion >= PERIODO_MEDICION_MS) {
+    ultimaMedicion = millis();
+    temperaturaActual = leerTemperatura();
+  }
+
+// TAREA B: inspeccion en el checkpoint.
+  bool huboInspeccion = false;
+
+//se lee y se limpia la bandera dentro de una seccion critica
+  portENTER_CRITICAL(&muxBoton);
+  if (banderaBoton) {
+    banderaBoton = false;
+    huboInspeccion = true;
+  }
+  portEXIT_CRITICAL(&muxBoton);
+
+  if (huboInspeccion) {
+
+    //Se congela el valor medido
+    temperaturaLatch = temperaturaActual;
+
+    // Se clasifica segun la Tabla 1 
+    uint8_t idx = determinarEstado(temperaturaLatch);
+
+    // Se aplican los actuadores
+    aplicarColor(ESTADOS[idx].r, ESTADOS[idx].g, ESTADOS[idx].b);
+    moverServo(ESTADOS[idx].angulo);
+
+    //Se actualiza el display
+    actualizarDisplay(temperaturaLatch);
+
+    //Reporte por puerto serie
+    Serial.print("Inspeccion -> T = ");
+    Serial.print(temperaturaLatch, 1);
+    Serial.print(" C | Estado: ");
+    Serial.print(ESTADOS[idx].nombre);
+    Serial.print(" | Compuerta: ");
+    Serial.print(ESTADOS[idx].angulo);
+    Serial.println(" grados");
+
+  }
+
+
+  
+}
+void handleMessage(AdafruitIO_Data *data) {
+
+  Serial.print("received <- ");
+  Serial.println(data->value());
+}
